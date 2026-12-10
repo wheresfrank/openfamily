@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -8,6 +9,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"strings"
+	"uuid"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/wheresfrank/openfamily/backend/internal/auth"
@@ -15,7 +17,8 @@ import (
 
 // DeviceKeyHeader carries the per-device ingest credential as
 // "<device_id>.<ingest_key>". The ingest key is a write-only, device-scoped
-// secret: it authorizes POST /locations and POST /devices/heartbeat only.
+// secret: it authorizes native location ingest and heartbeat. The same key
+// can be used with HTTP Basic on POST /owntracks.
 //
 // It exists because the app's background reporter runs in a headless Flutter
 // isolate where the Keystore-backed secure store (which holds the refresh
@@ -112,20 +115,56 @@ func RequireAuthOrDeviceIngestKey(tm *auth.TokenManager, pool *pgxpool.Pool) fun
 				http.Error(w, `{"error":"malformed device key"}`, http.StatusUnauthorized)
 				return
 			}
-			var ownerID *string
-			var storedHash *string
-			if err := pool.QueryRow(r.Context(),
-				`SELECT user_id, ingest_key_hash FROM devices WHERE id = $1`, deviceID,
-			).Scan(&ownerID, &storedHash); err != nil || ownerID == nil || storedHash == nil {
-				http.Error(w, `{"error":"invalid device key"}`, http.StatusUnauthorized)
-				return
-			}
-			if !ingestKeysEqual(*storedHash, key) {
+			ownerID := deviceIngestKeyOwner(r.Context(), pool, deviceID, key)
+			if ownerID == "" {
 				http.Error(w, `{"error":"invalid device key"}`, http.StatusUnauthorized)
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(ContextWithClaims(r.Context(),
-				&auth.Claims{UserID: *ownerID, TokenType: auth.AccessToken})))
+				&auth.Claims{UserID: ownerID, TokenType: auth.AccessToken})))
+		})
+	}
+}
+
+func deviceIngestKeyOwner(ctx context.Context, pool *pgxpool.Pool, deviceID, key string) string {
+	var ownerID, storedHash *string
+	if err := pool.QueryRow(ctx,
+		`SELECT user_id, ingest_key_hash FROM devices WHERE id = $1`, deviceID,
+	).Scan(&ownerID, &storedHash); err != nil || ownerID == nil || storedHash == nil {
+		return ""
+	}
+	if !ingestKeysEqual(*storedHash, key) {
+		return ""
+	}
+	return *ownerID
+}
+
+type basicDeviceIDKey struct{}
+
+// BasicDeviceIDFromContext returns the device authenticated by HTTP Basic.
+func BasicDeviceIDFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(basicDeviceIDKey{}).(string)
+	return id
+}
+
+// RequireBasicDeviceIngestKey authenticates the device UUID and ingest key
+// from HTTP Basic only. It binds both the owner and the device to the request.
+func RequireBasicDeviceIngestKey(pool *pgxpool.Pool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id, key, ok := r.BasicAuth()
+			deviceID, err := uuid.Parse(id)
+			if ok && key != "" && r.URL.User == nil && len(r.Header.Values("Authorization")) == 1 &&
+				err == nil && strings.EqualFold(id, deviceID.String()) {
+				if owner := deviceIngestKeyOwner(r.Context(), pool, deviceID.String(), key); owner != "" {
+					ctx := ContextWithClaims(r.Context(), &auth.Claims{UserID: owner, TokenType: auth.AccessToken})
+					ctx = context.WithValue(ctx, basicDeviceIDKey{}, deviceID.String())
+					next.ServeHTTP(w, r.WithContext(ctx))
+					return
+				}
+			}
+			w.Header().Set("WWW-Authenticate", `Basic realm="OpenFamily OwnTracks"`)
+			http.Error(w, `{"error":"invalid device credentials"}`, http.StatusUnauthorized)
 		})
 	}
 }

@@ -196,20 +196,7 @@ func main() {
 		r.Post("/alerts/{id}/resolve", srv.ResolveAlert)
 	})
 
-	// Location ingest: accepts either a Bearer access token or the per-device
-	// ingest key (X-Device-Key), so the headless background reporter keeps
-	// working after the 15-minute access token expires without ever holding
-	// the 30-day refresh token outside secure storage.
-	r.Group(func(r chi.Router) {
-		r.Use(mid.RequireAuthOrDeviceIngestKey(tm, pool))
-
-		r.Post("/devices/heartbeat", srv.HeartbeatDevice)
-		r.Post("/locations", srv.IngestLocation)
-		// Offline backfill: points queued while the device had no data,
-		// delivered newest-first once connectivity returns. Relaxed freshness
-		// rules, no geofence/broadcast side effects (see location_batch.go).
-		r.Post("/locations/batch", srv.IngestLocationBatch)
-	})
+	registerIngestRoutes(r, srv)
 
 	// Platform admin API, namespaced under /api/admin/* so it never collides
 	// with the admin SPA served at /admin/* (which falls back to index.html for
@@ -390,4 +377,23 @@ func adminStaticHandler(fsys fs.FS, index []byte) http.HandlerFunc {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(index)
 	}
+}
+
+func registerIngestRoutes(r chi.Router, srv *handlers.Server) {
+	r.With(mid.RequireBasicDeviceIngestKey(srv.Pool)).Post("/owntracks", srv.IngestOwnTracks)
+
+	// Location ingest: accepts either a Bearer access token or the per-device
+	// ingest key (X-Device-Key), so the headless background reporter keeps
+	// working after the 15-minute access token expires without ever holding
+	// the 30-day refresh token outside secure storage.
+	r.Group(func(r chi.Router) {
+		r.Use(mid.RequireAuthOrDeviceIngestKey(srv.TM, srv.Pool))
+
+		r.Post("/devices/heartbeat", srv.HeartbeatDevice)
+		r.Post("/locations", srv.IngestLocation)
+		// Offline backfill: points queued while the device had no data,
+		// delivered newest-first once connectivity returns. Relaxed freshness
+		// rules, no geofence/broadcast side effects (see location_batch.go).
+		r.Post("/locations/batch", srv.IngestLocationBatch)
+	})
 }

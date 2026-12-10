@@ -36,6 +36,20 @@ const (
 	stationaryDedupMeters = 25.0
 )
 
+type locationReport struct {
+	DeviceID       string     `json:"device_id"`
+	TS             *time.Time `json:"ts,omitempty"`
+	Lat            float64    `json:"lat"`
+	Lon            float64    `json:"lon"`
+	AccuracyMeters *float64   `json:"accuracy_meters,omitempty"`
+	AltitudeMeters *float64   `json:"altitude_meters,omitempty"`
+	SpeedMPS       *float64   `json:"speed_mps,omitempty"`
+	HeadingDeg     *float64   `json:"heading_deg,omitempty"`
+	BatteryPct     *float64   `json:"battery_pct,omitempty"`
+	MotionState    string     `json:"motion_state,omitempty"`
+	Source         string     `json:"source,omitempty"`
+}
+
 // IngestLocation stores a single location point for a device owned by the
 // authenticated user. The device must already be registered.
 func (s *Server) IngestLocation(w http.ResponseWriter, r *http.Request) {
@@ -44,28 +58,27 @@ func (s *Server) IngestLocation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthenticated")
 		return
 	}
-	if s.LocationLimit != nil && !s.LocationLimit.Allow("loc:"+claims.UserID, ingestPerWindow, ingestWindow) {
-		writeError(w, http.StatusTooManyRequests, "too many location reports")
+	if !s.allowLocationReport(w, claims.UserID) {
 		return
 	}
 
-	var req struct {
-		DeviceID       string     `json:"device_id"`
-		TS             *time.Time `json:"ts,omitempty"`
-		Lat            float64    `json:"lat"`
-		Lon            float64    `json:"lon"`
-		AccuracyMeters *float64   `json:"accuracy_meters,omitempty"`
-		AltitudeMeters *float64   `json:"altitude_meters,omitempty"`
-		SpeedMPS       *float64   `json:"speed_mps,omitempty"`
-		HeadingDeg     *float64   `json:"heading_deg,omitempty"`
-		BatteryPct     *float64   `json:"battery_pct,omitempty"`
-		MotionState    string     `json:"motion_state,omitempty"`
-		Source         string     `json:"source,omitempty"`
-	}
+	var req locationReport
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	s.ingestLocation(w, r, claims.UserID, req, false)
+}
+
+func (s *Server) allowLocationReport(w http.ResponseWriter, userID string) bool {
+	if s.LocationLimit != nil && !s.LocationLimit.Allow("loc:"+userID, ingestPerWindow, ingestWindow) {
+		writeError(w, http.StatusTooManyRequests, "too many location reports")
+		return false
+	}
+	return true
+}
+
+func (s *Server) ingestLocation(w http.ResponseWriter, r *http.Request, userID string, req locationReport, ownTracks bool) {
 	if req.DeviceID == "" {
 		writeError(w, http.StatusBadRequest, "device_id is required")
 		return
@@ -97,7 +110,7 @@ func (s *Server) IngestLocation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "device not found")
 		return
 	}
-	if ownerID != claims.UserID {
+	if ownerID != userID {
 		writeError(w, http.StatusForbidden, "device does not belong to you")
 		return
 	}
@@ -129,7 +142,11 @@ func (s *Server) IngestLocation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if lastTS != nil && !ts.After(*lastTS) {
-		writeError(w, http.StatusBadRequest, "ts is not newer than the user's last location")
+		if ownTracks {
+			ackOwnTracks(w)
+		} else {
+			writeError(w, http.StatusBadRequest, "ts is not newer than the user's last location")
+		}
 		return
 	}
 
@@ -179,6 +196,10 @@ func (s *Server) IngestLocation(w http.ResponseWriter, r *http.Request) {
 		// fix timestamp. A delayed fix must never move "last seen" backwards.
 		go s.broadcastPresence(ownerID, time.Now().UTC(), req.BatteryPct)
 
+		if ownTracks {
+			ackOwnTracks(w)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status": "deduplicated",
 			"ts":     ts,
@@ -267,6 +288,10 @@ func (s *Server) IngestLocation(w http.ResponseWriter, r *http.Request) {
 		})
 	}()
 
+	if ownTracks {
+		ackOwnTracks(w)
+		return
+	}
 	writeJSON(w, http.StatusCreated, models.Location{
 		DeviceID:       req.DeviceID,
 		TS:             ts,

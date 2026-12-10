@@ -37,6 +37,52 @@ CADDYFILE=Caddyfile.with-push
 Install the [ntfy Android app](https://ntfy.sh/) on each phone. UnifiedPush
 registration is silent; if alerts never arrive, ntfy is usually missing.
 
+## External location reporting (OwnTracks HTTP)
+
+When another app collects GPS fixes, it can send them to OpenFamily through
+`POST https://openfamily.example.com/owntracks`. Use HTTPS and an
+`Authorization: Basic …` header: the username is a registered OpenFamily
+**device UUID**, and the password is that device's **ingest key**. Do not put
+credentials in the URL or use an account password or JWT. The device's owner
+receives the fix; `tid`, `X-Limit-U`, `X-Limit-D`, and `X-Limit-TID` do not select
+an OpenFamily user or device.
+
+Use a dedicated device registration for each reporting phone. As the intended
+owner, register it with the authenticated `POST /devices` endpoint (for example,
+with `{"platform":"android","name":"Colota"}`). Save the returned `id` and
+`ingest_key` securely; the plaintext key is shown only when issued. If you lose
+it, authenticated `POST /devices/{id}/ingest-key` issues a replacement and
+invalidates the old key. Do not rotate an active native app's key just to set up
+a separate reporter.
+
+For [Colota Forwarder](https://colota.app/docs/integrations/forwarder-reference/),
+add one target per reporting device, with a matching `FILTER_TID` when routing
+multiple phones. Use the next available target number:
+
+```dotenv
+TARGET_1_URL=https://openfamily.example.com/owntracks
+TARGET_1_TYPE=owntracks
+TARGET_1_AUTH="Basic <base64-of-device-uuid-colon-ingest-key>"
+TARGET_1_BATCH_MODE=latest
+# Optional: match this phone's incoming Colota tracker ID when sharing a forwarder.
+# TARGET_1_FILTER_TID=phone1
+```
+
+The Base64 value encodes `device-uuid:ingest-key` and is itself a credential.
+Keep the Forwarder's `.env` private. `latest` selects the newest point in a
+batch; individual reports are still sent individually.
+
+The endpoint accepts one unencrypted `_type: "location"` object per request,
+with numeric `lat` and `lon` and a positive integer `tst` (Unix seconds).
+Optional `acc`, `alt`, `vel`, `cog`, and `batt` map to the normal location fields;
+`vel` is converted from km/h to m/s. Other OwnTracks message types return `400`.
+This is live reporting, not a history import, MQTT broker, or OwnTracks friends
+and commands service. The normal freshness window (15 minutes old to 5 minutes
+in the future), per-user rate limit, and stationary deduplication apply.
+Accepted fixes, stationary fixes, and otherwise valid replays no newer than the
+user's last stored fix all return `200` with `[]`; replayed fixes do not update
+location or presence. Native OpenFamily reporting is unchanged.
+
 ## Map tiles
 
 Default street tiles are public OSM; satellite is Esri. Those hosts see the
