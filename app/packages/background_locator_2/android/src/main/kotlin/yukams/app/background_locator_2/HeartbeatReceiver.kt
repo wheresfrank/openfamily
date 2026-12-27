@@ -17,5 +17,6 @@ class HeartbeatReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Keys.ACTION_HEARTBEAT) return
         IsolateHolderService.dispatchHeartbeat(context)
+        IsolateHolderService.recoverStaleLocationUpdates()
     }
 }
