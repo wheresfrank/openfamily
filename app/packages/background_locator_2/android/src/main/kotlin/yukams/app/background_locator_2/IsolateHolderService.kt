@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import android.content.pm.PackageManager
@@ -99,6 +100,12 @@ class IsolateHolderService : MethodChannel.MethodCallHandler, LocationUpdateList
             }
         }
 
+        /** Entry point for the liveness alarm: recover a silent location stream. */
+        @JvmStatic
+        internal fun recoverStaleLocationUpdates() {
+            activeInstance?.rearmIfStale()
+        }
+
         /** Entry point for movement-state transitions detected by
          *  [ActivityTransitionsReceiver]. */
         @JvmStatic
@@ -130,6 +137,9 @@ class IsolateHolderService : MethodChannel.MethodCallHandler, LocationUpdateList
     /** Whether [locatorClient] is currently running the low-power stationary
      *  profile. Guards against redundant client churn on repeated events. */
     private var isStillProfile = false
+
+    /** `SystemClock.elapsedRealtime()` of the last fix or (re-)registration. */
+    private var lastLocationActivityAt = 0L
 
     override fun onBind(intent: Intent?): IBinder? {
         return null
@@ -446,18 +456,36 @@ class IsolateHolderService : MethodChannel.MethodCallHandler, LocationUpdateList
         val base = activeRequest ?: return
         if (moving == !isStillProfile) return
 
-        val profile = if (moving) {
-            base
-        } else {
-            LocationRequestOptions(
-                interval = maxOf(base.interval, ActivityTransitionsManager.STILL_INTERVAL_MS),
-                accuracy = LocationRequest.PRIORITY_BALANCED_POWER_ACCURACY,
-                distanceFilter = 0f,
-            )
-        }
+        val profile = if (moving) base else stationaryProfile(base)
         isStillProfile = !moving
         Log.d("IsolateHolderService", "applying ${if (moving) "moving" else "stationary"} location profile")
 
+        restartLocationClient(profile)
+    }
+
+    /**
+     * Play services drops location and activity-transition registrations when
+     * it restarts (for example while it updates itself), without any callback.
+     * The foreground service stays up, so nothing else would ever ask again.
+     */
+    @Synchronized
+    private fun rearmIfStale() {
+        val base = activeRequest ?: return
+        if (!LocationStaleness.isStale(lastLocationActivityAt, SystemClock.elapsedRealtime())) return
+        Log.w("IsolateHolderService", "no recent location; registering again")
+
+        ActivityTransitionsManager.stop(this)
+        ActivityTransitionsManager.start(this)
+        restartLocationClient(if (isStillProfile) stationaryProfile(base) else base)
+    }
+
+    private fun stationaryProfile(base: LocationRequestOptions) = LocationRequestOptions(
+        interval = maxOf(base.interval, ActivityTransitionsManager.STILL_INTERVAL_MS),
+        accuracy = LocationRequest.PRIORITY_BALANCED_POWER_ACCURACY,
+        distanceFilter = 0f,
+    )
+
+    private fun restartLocationClient(request: LocationRequestOptions) {
         googleFallbackRunnable?.let { serviceHandler.removeCallbacks(it) }
         googleFallbackRunnable = null
         usingGoogleLocationClient = false
@@ -467,10 +495,12 @@ class IsolateHolderService : MethodChannel.MethodCallHandler, LocationUpdateList
             // The previous client may not have registered a callback.
         }
 
-        context?.let { startLocationClient(it, profile) }
+        context?.let { startLocationClient(it, request) }
     }
 
-    private fun startLocationClient(context: Context, request: LocationRequestOptions) {        when (PreferencesManager.getLocationClient(context)) {
+    private fun startLocationClient(context: Context, request: LocationRequestOptions) {
+        lastLocationActivityAt = SystemClock.elapsedRealtime()
+        when (PreferencesManager.getLocationClient(context)) {
             LocationClient.Google -> {
                 try {
                     val googleClient = GoogleLocationProviderClient(context, this) { error ->
@@ -545,6 +575,7 @@ class IsolateHolderService : MethodChannel.MethodCallHandler, LocationUpdateList
     }
 
     override fun onLocationUpdated(location: HashMap<Any, Any>?) {
+        lastLocationActivityAt = SystemClock.elapsedRealtime()
         try {
             if (usingGoogleLocationClient) {
                 googleFallbackRunnable?.let { serviceHandler.removeCallbacks(it) }
