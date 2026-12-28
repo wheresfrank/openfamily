@@ -96,7 +96,7 @@ fun getAccuracy(key: Int): Int {
         0 -> LocationRequest.PRIORITY_NO_POWER
         1 -> LocationRequest.PRIORITY_LOW_POWER
         2 -> LocationRequest.PRIORITY_BALANCED_POWER_ACCURACY
-        3 -> LocationRequest.PRIORITY_BALANCED_POWER_ACCURACY
+        3 -> LocationRequest.PRIORITY_HIGH_ACCURACY
         4 -> LocationRequest.PRIORITY_HIGH_ACCURACY
         else -> LocationRequest.PRIORITY_HIGH_ACCURACY
     }
